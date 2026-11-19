@@ -4,6 +4,7 @@
 #include "Singleton.hpp"
 #include "Util.hpp"
 #include "FMTLogger.hpp"
+#include "fmt/format.h"
 #include "YMLConfig.hpp"
 #include "SQLiteManager.hpp"
 
@@ -29,12 +30,15 @@ public:
         bool ret = m_DBManager->Execute(sql, cb, op.c_str(), errorString);
         if(!ret)
         {
-            sprintf(errorBuffer, "ErrorMsg:%s, SQL:%s", errorString.c_str(), sql.c_str());
+            auto result = fmt::format_to_n(errorBuffer, sizeof(errorBuffer) - 1,
+                                           "ErrorMsg:{}, SQL:{}", errorString, sql);
+            *result.out = '\0';
             FMTLOG(fmtlog::WRN, "UserDBManager::UpdateUserPermissionTable failed, ErrorMsg:{} SQL:{}", errorString, sql);
         }
         else
         {
-            sprintf(errorBuffer, "SQL: %s", sql.c_str());
+            auto result = fmt::format_to_n(errorBuffer, sizeof(errorBuffer) - 1, "SQL: {}", sql);
+            *result.out = '\0';
             FMTLOG(fmtlog::INF, "UserDBManager::UpdateUserPermissionTable successed, sql:{}", sql);
         }
         errorString = errorBuffer;
@@ -59,12 +63,15 @@ public:
         bool ret = m_DBManager->Execute(sql, cb, op.c_str(), errorString);
         if(!ret)
         {
-            sprintf(errorBuffer, "ErrorMsg: %s, SQL: %s", errorString.c_str(), sql.c_str());
+            auto result = fmt::format_to_n(errorBuffer, sizeof(errorBuffer) - 1,
+                                           "ErrorMsg: {}, SQL: {}", errorString, sql);
+            *result.out = '\0';
             FMTLOG(fmtlog::WRN, "UserDBManager::UpdateAppStatusTable failed, ErrorMsg:{} sql:{}", errorString, sql);
         }
         else
         {
-            sprintf(errorBuffer, "SQL: %s", sql.c_str());
+            auto result = fmt::format_to_n(errorBuffer, sizeof(errorBuffer) - 1, "SQL: {}", sql);
+            *result.out = '\0';
             FMTLOG(fmtlog::INF, "UserDBManager::UpdateAppStatusTable successed, sql:{}", sql);
         }
         errorString = errorBuffer;

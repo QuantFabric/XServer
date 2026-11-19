@@ -6,8 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <cstdlib>
-#include <mutex>
-#include <unordered_map>
+#include <vector>
 #include <unistd.h>
 #include "FMTLogger.hpp"
 #include "PackMessage.hpp"
@@ -45,13 +44,43 @@ protected:
     static En_HP_HandleResult __stdcall OnShutdown(HP_Server pSender);
 public:
     static Utils::LockFreeQueue<Message::PackMessage> m_PackMessageQueue;
-    typedef phmap::parallel_flat_hash_map<HP_CONNID, Connection, phmap::priv::hash_default_hash<HP_CONNID>,
-                                     phmap::priv::hash_default_eq<HP_CONNID>,
-                                     std::allocator<std::pair<const HP_CONNID, Connection>>, 8, std::shared_mutex>
+    typedef phmap::parallel_flat_hash_map<HP_CONNID, Connection,
+                                          phmap::Hash<HP_CONNID>,
+                                          phmap::EqualTo<HP_CONNID>,
+                                          std::allocator<std::pair<const HP_CONNID, Connection>>,
+                                          8, std::shared_mutex>
     ConnectionMapT;
+
+    static void AddConnection(const Connection& connection);
+    static void AddNewConnection(const Connection& connection);
+    static void RemoveConnection(HP_CONNID dwConnID);
+    static size_t CountNewConnections();
+    static std::vector<Connection> SnapshotNewConnections();
+    static void ClearNewConnections();
+
+    template <typename Modifier>
+    static bool ModifyConnection(HP_CONNID dwConnID, Modifier&& modifier)
+    {
+        bool found = false;
+        m_sConnections.modify_if(dwConnID, [&](ConnectionMapT::value_type& item) {
+            found = true;
+            modifier(item.second);
+        });
+        return found;
+    }
+
+    // The visitor runs while the corresponding map shard is read-locked.
+    template <typename Visitor>
+    static void ForEachConnection(Visitor&& visitor)
+    {
+        m_sConnections.for_each([&](const ConnectionMapT::value_type& item) {
+            visitor(item.second);
+        });
+    }
+
+private:
     static ConnectionMapT m_sConnections;
     static ConnectionMapT m_newConnections;
-private:
     std::string m_ServerIP;
     unsigned int m_ServerPort;
     HP_TcpServer m_pServer;

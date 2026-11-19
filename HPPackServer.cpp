@@ -64,24 +64,55 @@ void HPPackServer::SendData(HP_CONNID dwConnID, const unsigned char *pBuffer, in
     }
 }
 
+void HPPackServer::AddConnection(const Connection& connection)
+{
+    m_sConnections.insert(std::pair<HP_CONNID, Connection>(connection.dwConnID, connection));
+}
+
+void HPPackServer::AddNewConnection(const Connection& connection)
+{
+    m_newConnections.insert(std::pair<HP_CONNID, Connection>(connection.dwConnID, connection));
+}
+
+void HPPackServer::RemoveConnection(HP_CONNID dwConnID)
+{
+    m_sConnections.erase(dwConnID);
+    m_newConnections.erase(dwConnID);
+}
+
+size_t HPPackServer::CountNewConnections()
+{
+    size_t count = 0;
+    m_newConnections.for_each([&](const ConnectionMapT::value_type&) {
+        ++count;
+    });
+    return count;
+}
+
+std::vector<Connection> HPPackServer::SnapshotNewConnections()
+{
+    std::vector<Connection> connections;
+    m_newConnections.for_each([&](const ConnectionMapT::value_type& item) {
+        connections.push_back(item.second);
+    });
+    return connections;
+}
+
+void HPPackServer::ClearNewConnections()
+{
+    m_newConnections.clear();
+}
+
 En_HP_HandleResult __stdcall HPPackServer::OnAccept(HP_Server pSender, HP_CONNID dwConnID, UINT_PTR soClient)
 {
     TCHAR szAddress[50];
     int iAddressLen = sizeof(szAddress) / sizeof(TCHAR);
     USHORT usPort;
     ::HP_Server_GetRemoteAddress(pSender, dwConnID, szAddress, &iAddressLen, &usPort);
-    std::mutex mtx;
-    mtx.lock();
-    Connection connection;
-    memset(&connection, 0, sizeof(connection));
+    Connection connection = {};
     connection.dwConnID = dwConnID;
     connection.pSender = pSender;
-    auto it = m_sConnections.find(dwConnID);
-    if (m_sConnections.end() == it)
-    {
-        m_sConnections.insert(std::pair<HP_CONNID, Connection>(dwConnID, connection));
-    }
-    mtx.unlock();
+    AddConnection(connection);
     FMTLOG(fmtlog::INF, "HPPackServer::OnAccept accept an new connection dwConnID:{} from {}:{}",  dwConnID, szAddress, usPort);
     return HR_OK;
 }
@@ -103,14 +134,15 @@ En_HP_HandleResult __stdcall HPPackServer::OnReceive(HP_Server pSender, HP_CONNI
     // LoginRequest
     if (Message::EMessageType::ELoginRequest == message.MessageType)
     {
-        auto it = m_sConnections.find(dwConnID);
-        if (it != m_sConnections.end())
+        bool found = ModifyConnection(dwConnID, [&](Connection& connection) {
+            connection.ClientType = message.LoginRequest.ClientType;
+            strncpy(connection.Colo, message.LoginRequest.Colo, sizeof(connection.Colo));
+            strncpy(connection.Account, message.LoginRequest.Account, sizeof(connection.Account));
+            strncpy(connection.PassWord, message.LoginRequest.PassWord, sizeof(connection.PassWord));
+            strncpy(connection.UUID, message.LoginRequest.UUID, sizeof(connection.UUID));
+        });
+        if (found)
         {
-            it->second.ClientType = message.LoginRequest.ClientType;
-            strncpy(it->second.Colo, message.LoginRequest.Colo, sizeof(it->second.Colo));
-            strncpy(it->second.Account, message.LoginRequest.Account, sizeof(it->second.Account));
-            strncpy(it->second.PassWord, message.LoginRequest.PassWord, sizeof(it->second.PassWord));
-            strncpy(it->second.UUID, message.LoginRequest.UUID, sizeof(it->second.UUID));
             FMTLOG(fmtlog::INF, "HPPackServer::OnReceive accept an new Client login from {}:{}, Account:{} PassWord:{}",
                     szAddress, usPort, message.LoginRequest.Account, message.LoginRequest.PassWord);
         }
@@ -126,16 +158,7 @@ En_HP_HandleResult __stdcall HPPackServer::OnClose(HP_Server pSender, HP_CONNID 
     USHORT usPort;
     ::HP_Server_GetRemoteAddress(pSender, dwConnID, szAddress, &iAddressLen, &usPort);
 
-    auto it = m_sConnections.find(dwConnID);
-    if (it != m_sConnections.end())
-    {
-        m_sConnections.erase(dwConnID);
-    }
-    auto it1 = m_newConnections.find(dwConnID);
-    if (it1 != m_newConnections.end())
-    {
-        m_newConnections.erase(dwConnID);
-    }
+    RemoveConnection(dwConnID);
     FMTLOG(fmtlog::WRN, "HPPackServer::OnClose have an connection dwConnID:{} from {}:{} closed",  dwConnID, szAddress, usPort);
 
     return HR_OK;

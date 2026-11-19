@@ -1,8 +1,13 @@
 #include "ServerEngine.h"
+#include "fmt/format.h"
 
 
-std::unordered_map<std::string, Message::TLoginResponse> ServerEngine::m_UserPermissionMap;
-std::unordered_map<std::string, Message::TAppStatus> ServerEngine::m_AppStatusMap;
+phmap::flat_hash_map<std::string, Message::TLoginResponse,
+                     phmap::Hash<std::string>,
+                     phmap::EqualTo<std::string>> ServerEngine::m_UserPermissionMap;
+phmap::flat_hash_map<std::string, Message::TAppStatus,
+                     phmap::Hash<std::string>,
+                     phmap::EqualTo<std::string>> ServerEngine::m_AppStatusMap;
 
 ServerEngine::ServerEngine()
 {
@@ -182,67 +187,91 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg)
     {
         std::string Plugins = it->second.Plugins;
         std::string errorString;
-        for (auto it1 = m_HPPackServer->m_sConnections.begin(); it1 != m_HPPackServer->m_sConnections.end(); ++it1)
-        {
-            if (Utils::equalWith(Account, it1->second.Account))
+        Connection loginConnection = {};
+        bool found = false;
+        m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+            if (found)
             {
-                if (Utils::equalWith(msg.LoginRequest.PassWord, it->second.PassWord))
+                return;
+            }
+            if (Utils::equalWith(Account, connection.Account))
+            {
+                loginConnection = connection;
+                found = true;
+            }
+            else
+            {
+                errorString = "Account or UUID not matched.";
+            }
+        });
+        if (found)
+        {
+            if (Utils::equalWith(msg.LoginRequest.PassWord, it->second.PassWord))
+            {
+                it->second.ErrorID = 0;
+                strncpy(it->second.ErrorMsg, "Login Successed.", sizeof(it->second.ErrorMsg));
+            }
+            else
+            {
                 {
-                    it->second.ErrorID = 0;
-                    strncpy(it->second.ErrorMsg, "Login Successed.", sizeof(it->second.ErrorMsg));
+                    // send LoginResponse
+                    Message::PackMessage message;
+                    memset(&message, 0, sizeof(message));
+                    message.MessageType = Message::EMessageType::ELoginResponse;
+                    it->second.ErrorID = 0X1000;
+                    auto result = fmt::format_to_n(it->second.ErrorMsg, sizeof(it->second.ErrorMsg) - 1,
+                                                   "Login Failed, Invalid PassWord:{}", msg.LoginRequest.PassWord);
+                    *result.out = '\0';
+                    memcpy(&message.LoginResponse, &it->second, sizeof(message.LoginResponse));
+                    m_HPPackServer->SendData(loginConnection.dwConnID, (const unsigned char*)&message, sizeof(message));
                 }
-                else
                 {
-                    {
-                        // send LoginResponse
-                        Message::PackMessage message;
-                        memset(&message, 0, sizeof(message));
-                        message.MessageType = Message::EMessageType::ELoginResponse;
-                        it->second.ErrorID = 0X1000;
-                        sprintf(it->second.ErrorMsg, "Login Failed, Invalid PassWord:%s", msg.LoginRequest.PassWord);
-                        memcpy(&message.LoginResponse, &it->second, sizeof(message.LoginResponse));
-                        m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
-                    }
-                    {
-                        char errorString[256] = {0};
-                        sprintf(errorString, "%s Login Failed, PassWord Invalid:%s", Account.c_str(), msg.LoginRequest.PassWord);
-                        Message::PackMessage message;
-                        memset(&message, 0, sizeof(message));
-                        message.MessageType = Message::EMessageType::EEventLog;
-                        message.EventLog.Level = Message::EEventLogLevel::EERROR;
-                        strncpy(message.EventLog.App, "XServer", sizeof(message.EventLog.App));
-                        strncpy(message.EventLog.Event, errorString, sizeof(message.EventLog.Event));
-                        strncpy(message.EventLog.UpdateTime, Utils::getCurrentTimeUs(), sizeof(message.EventLog.UpdateTime));
-                        m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
-                        FMTLOG(fmtlog::WRN, "{} Login Failed, PassWord Invalid:{}", Account, msg.LoginRequest.PassWord);
-                    }
-                    return;
+                    char errorString[256] = {0};
+                    auto result = fmt::format_to_n(errorString, sizeof(errorString) - 1,
+                                                   "{} Login Failed, PassWord Invalid:{}", Account, msg.LoginRequest.PassWord);
+                    *result.out = '\0';
+                    Message::PackMessage message;
+                    memset(&message, 0, sizeof(message));
+                    message.MessageType = Message::EMessageType::EEventLog;
+                    message.EventLog.Level = Message::EEventLogLevel::EERROR;
+                    strncpy(message.EventLog.App, "XServer", sizeof(message.EventLog.App));
+                    strncpy(message.EventLog.Event, errorString, sizeof(message.EventLog.Event));
+                    strncpy(message.EventLog.UpdateTime, Utils::getCurrentTimeUs(), sizeof(message.EventLog.UpdateTime));
+                    m_HPPackServer->SendData(loginConnection.dwConnID, (const unsigned char*)&message, sizeof(message));
+                    FMTLOG(fmtlog::WRN, "{} Login Failed, PassWord Invalid:{}", Account, msg.LoginRequest.PassWord);
                 }
-                if(Utils::equalWith(it1->second.Account, "root") || Utils::equalWith(it1->second.Account, "admin"))
+                return;
+            }
+            if(Utils::equalWith(loginConnection.Account, "root") || Utils::equalWith(loginConnection.Account, "admin"))
+            {
+                if(Plugins.find(PLUGIN_PERMISSION) == std::string::npos)
                 {
-                    if(Plugins.find(PLUGIN_PERMISSION) == std::string::npos)
+                    if(Plugins.length() > 0)
                     {
-                        if(Plugins.length() > 0)
-                        {
-                            Plugins += "|";
-                        }
-                        Plugins += PLUGIN_PERMISSION;
+                        Plugins += "|";
                     }
+                    Plugins += PLUGIN_PERMISSION;
                 }
-                strncpy(it->second.Plugins, Plugins.c_str(), sizeof(it->second.Plugins));
-                strncpy(it1->second.Plugins, Plugins.c_str(), sizeof(it1->second.Plugins));
-                strncpy(it1->second.Messages, it->second.Messages, sizeof(it1->second.Messages));
+            }
+            strncpy(it->second.Plugins, Plugins.c_str(), sizeof(it->second.Plugins));
+            bool modified = m_HPPackServer->ModifyConnection(loginConnection.dwConnID, [&](Connection& connection) {
+                strncpy(connection.Plugins, Plugins.c_str(), sizeof(connection.Plugins));
+                strncpy(connection.Messages, it->second.Messages, sizeof(connection.Messages));
+                loginConnection = connection;
+            });
+            if (modified)
+            {
                 // add new connection
-                m_HPPackServer->m_newConnections.insert(std::pair<HP_CONNID, Connection>(it1->second.dwConnID, it1->second));
+                m_HPPackServer->AddNewConnection(loginConnection);
                 {
                     // send LoginResponse
                     Message::PackMessage message;
                     memset(&message, 0, sizeof(message));
                     message.MessageType = Message::EMessageType::ELoginResponse;
                     memcpy(&message.LoginResponse, &it->second, sizeof(message.LoginResponse));
-                    m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
+                    m_HPPackServer->SendData(loginConnection.dwConnID, (const unsigned char*)&message, sizeof(message));
                 }
-                if(Utils::equalWith(it1->second.Account, "root") || Utils::equalWith(it1->second.Account, "admin"))
+                if(Utils::equalWith(loginConnection.Account, "root") || Utils::equalWith(loginConnection.Account, "admin"))
                 {
                     for (auto it3 = m_UserPermissionMap.begin(); it3 != m_UserPermissionMap.end(); it3++)
                     {
@@ -250,20 +279,15 @@ void ServerEngine::HandleLoginRequest(const Message::PackMessage &msg)
                         memset(&message, 0, sizeof(message));
                         message.MessageType = Message::EMessageType::ELoginResponse;
                         memcpy(&message.LoginResponse, &it3->second, sizeof(message.LoginResponse));
-                        m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char*)&message, sizeof(message));
+                        m_HPPackServer->SendData(loginConnection.dwConnID, (const unsigned char*)&message, sizeof(message));
                         FMTLOG(fmtlog::INF, "ServerEngine::HandleLoginRequest UserName:{} Role:{} Plugins:{}",
                                 it3->second.Account, it3->second.Role, it3->second.Plugins);
                     }
                 }
-                break;
-            }
-            else
-            {
-                errorString = "Account or UUID not matched.";
             }
         }
         FMTLOG(fmtlog::INF, "ServerEngine::HandleLoginRequest new Connection, Account:{} UUID:{} newConnections:{} errorMsg:{}",
-                msg.LoginRequest.Account, msg.LoginRequest.UUID, m_HPPackServer->m_newConnections.size(), errorString);
+                msg.LoginRequest.Account, msg.LoginRequest.UUID, m_HPPackServer->CountNewConnections(), errorString);
     }
     else
     {
@@ -288,46 +312,43 @@ void ServerEngine::HandleCommand(const Message::PackMessage &msg)
             || Message::ECommandType::EUPDATE_RISK_ACCOUNT_LOCKED == msg.Command.CmdType
             || Message::ECommandType::EDELETE_RISK_ACCOUNT_LOCKED == msg.Command.CmdType)
     {
-        for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-        {
-            std::string Colo = it->second.Colo;
-            if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.Command.Colo)
+        m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+            std::string Colo = connection.Colo;
+            if(Message::EClientType::EXWATCHER == connection.ClientType && Colo == msg.Command.Colo)
             {
-                m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
                 FMTLOG(fmtlog::INF, "ServerEngine::HandleCommand Send Data to Connection:{} Colo:{}, Account:{}, MessgeType:{:#X}",
-                        it->second.dwConnID, Colo, it->second.Account, msg.MessageType);
+                        connection.dwConnID, Colo, connection.Account, msg.MessageType);
             }
-        }
+        });
     }
     // forward to XWatcher
     else if(Message::ECommandType::EKILL_APP == msg.Command.CmdType || Message::ECommandType::ESTART_APP == msg.Command.CmdType)
     {
-        for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-        {
-            std::string Colo = it->second.Colo;
-            if (Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.Command.Colo)
+        m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+            std::string Colo = connection.Colo;
+            if (Message::EClientType::EXWATCHER == connection.ClientType && Colo == msg.Command.Colo)
             {
-                m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
                 FMTLOG(fmtlog::INF, "ServerEngine::HandleCommand Send Data to Connection:{} Colo:{}, Account:{}, MessgeType:{:#X}",
-                        it->second.dwConnID, Colo, it->second.Account, msg.MessageType);
+                        connection.dwConnID, Colo, connection.Account, msg.MessageType);
             }
-        }
+        });
     }
     // forward to XWatcher
     else if(Message::ECommandType::ETRANSFER_FUND_IN == msg.Command.CmdType 
             || Message::ECommandType::ETRANSFER_FUND_OUT == msg.Command.CmdType
             || Message::ECommandType::EREPAY_MARGIN_DIRECT == msg.Command.CmdType)
     {
-        for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-        {
-            std::string Colo = it->second.Colo;
-            if (Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.Command.Colo)
+        m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+            std::string Colo = connection.Colo;
+            if (Message::EClientType::EXWATCHER == connection.ClientType && Colo == msg.Command.Colo)
             {
-                m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
                 FMTLOG(fmtlog::INF, "ServerEngine::HandleCommand Send Data to Connection:{} Colo:{}, Account:{}, MessgeType:{:#X}",
-                        it->second.dwConnID, Colo, it->second.Account, msg.MessageType);
+                        connection.dwConnID, Colo, connection.Account, msg.MessageType);
             }
-        }
+        });
     }
 }
 
@@ -336,16 +357,15 @@ void ServerEngine::HandleEventLog(const Message::PackMessage &msg)
     m_EventgLogHistoryQueue.push_back(msg);
 
     // forward to monitor
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if(Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleEventLog Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleAccountFund(const Message::PackMessage &msg)
@@ -354,16 +374,15 @@ void ServerEngine::HandleAccountFund(const Message::PackMessage &msg)
     std::string Account = msg.AccountFund.Account;
     m_LastAccountFundMap[Account] = msg;
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleAccountFund Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleAccountPosition(const Message::PackMessage &msg)
@@ -374,16 +393,15 @@ void ServerEngine::HandleAccountPosition(const Message::PackMessage &msg)
     std::string Key = Account + ":" + Ticker;
     m_LastAccountPostionMap[Key] = msg;
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if(Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleAccountPosition Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleOrderStatus(const Message::PackMessage &msg)
@@ -391,58 +409,55 @@ void ServerEngine::HandleOrderStatus(const Message::PackMessage &msg)
 
     m_OrderStatusHistoryQueue.push_back(msg);
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleOrderStatus Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleOrderRequest(const Message::PackMessage &msg)
 {
     // forward to XWatcher
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); it++)
-    {
-        std::string Colo = it->second.Colo;
-        if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Colo = connection.Colo;
+        if(Message::EClientType::EXWATCHER == connection.ClientType && Colo == msg.OrderRequest.Colo)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
             FMTLOG(fmtlog::INF, "ServerEngine::HandleOrderRequest send Order Request to connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
+                    connection.dwConnID, Colo, connection.Account);
         }
-        else if(Message::EClientType::EHFTRADER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+        else if(Message::EClientType::EHFTRADER == connection.ClientType && Colo == msg.OrderRequest.Colo)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
             FMTLOG(fmtlog::INF, "ServerEngine::HandleOrderRequest send Order Request to HFTrader connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
+                    connection.dwConnID, Colo, connection.Account);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleActionRequest(const Message::PackMessage &msg)
 {
     // forward to XWatcher
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); it++)
-    {
-        std::string Colo = it->second.Colo;
-        if(Message::EClientType::EXWATCHER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Colo = connection.Colo;
+        if(Message::EClientType::EXWATCHER == connection.ClientType && Colo == msg.OrderRequest.Colo)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
             FMTLOG(fmtlog::INF, "ServerEngine::HandleActionRequest send Action Request to connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
+                    connection.dwConnID, Colo, connection.Account);
         }
-        else if(Message::EClientType::EHFTRADER == it->second.ClientType && Colo == msg.OrderRequest.Colo)
+        else if(Message::EClientType::EHFTRADER == connection.ClientType && Colo == msg.OrderRequest.Colo)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, reinterpret_cast<const unsigned char*>(&msg), sizeof(msg));
             FMTLOG(fmtlog::INF, "ServerEngine::HandleActionRequest send Action Request to HFTrader connection:{} Colo:{} Account:{}", 
-                    it->second.dwConnID, Colo, it->second.Account);
+                    connection.dwConnID, Colo, connection.Account);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleRiskReport(const Message::PackMessage &msg)
@@ -484,16 +499,15 @@ void ServerEngine::HandleRiskReport(const Message::PackMessage &msg)
     }
 
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleRiskReport Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleColoStatus(const Message::PackMessage &msg)
@@ -502,16 +516,15 @@ void ServerEngine::HandleColoStatus(const Message::PackMessage &msg)
     std::string Colo = msg.ColoStatus.Colo;
     m_LastColoStatusMap[Colo] = msg;
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleColoStatus Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleAppStatus(const Message::PackMessage &msg)
@@ -524,16 +537,15 @@ void ServerEngine::HandleAppStatus(const Message::PackMessage &msg)
     m_LastAppStatusMap[Key] = msg;
     m_AppStatusMap[Key] = msg.AppStatus;
     // forward to monitor
-    for (auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleAppStatus Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleFutureMarketData(const Message::PackMessage &msg)
@@ -545,22 +557,21 @@ void ServerEngine::HandleFutureMarketData(const Message::PackMessage &msg)
         m_LastFutureMarketDataMap[msg.FutureMarketData.Ticker] = msg;
     }
     // forward to monitor
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleFutureMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-        else if (Message::EClientType::EXDATAPLAYER == it->second.ClientType)
+        else if (Message::EClientType::EXDATAPLAYER == connection.ClientType)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleFutureMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleStockMarketData(const Message::PackMessage &msg)
@@ -572,16 +583,15 @@ void ServerEngine::HandleStockMarketData(const Message::PackMessage &msg)
         m_LastStockMarketDataMap[msg.StockMarketData.Ticker] = msg;
     }
     // forward to monitor
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if (Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleStockMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleSpotMarketData(const Message::PackMessage &msg)
@@ -593,28 +603,27 @@ void ServerEngine::HandleSpotMarketData(const Message::PackMessage &msg)
         m_LastSpotMarketDataMap[msg.SpotMarketData.Ticker] = msg;
     }
     // forward to monitor
-    for(auto it = m_HPPackServer->m_sConnections.begin(); it != m_HPPackServer->m_sConnections.end(); ++it)
-    {
-        std::string Messages = it->second.Messages;
-        if(Message::EClientType::EXMONITOR == it->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
+    m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+        std::string Messages = connection.Messages;
+        if(Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleSpotMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-        else if(Message::EClientType::EXWATCHER == it->second.ClientType)
+        else if(Message::EClientType::EXWATCHER == connection.ClientType)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleSpotMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-        else if (Message::EClientType::EXDATAPLAYER == it->second.ClientType)
+        else if (Message::EClientType::EXDATAPLAYER == connection.ClientType)
         {
-            m_HPPackServer->SendData(it->second.dwConnID, (const unsigned char *)&msg, sizeof(msg));
+            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&msg, sizeof(msg));
             FMTLOG(fmtlog::DBG, "ServerEngine::HandleSpotMarketData Send Data to Connection:{} successed, Account:{}, Messages:{}, MessgeType:{:#X}",
-                    it->second.dwConnID, it->second.Account, Messages, msg.MessageType);
+                    connection.dwConnID, connection.Account, Messages, msg.MessageType);
         }
-    }
+    });
 }
 
 void ServerEngine::HandleSnapShotMessage(const Message::PackMessage &msg)
@@ -739,7 +748,7 @@ void ServerEngine::HistoryDataReplay()
         LastHistoryDataReplay();
         return;
     }
-    if(m_CurrentTimeStamp % 5000 == 0 && m_HPPackServer->m_newConnections.size() > 0)
+    if(m_CurrentTimeStamp % 5000 == 0 && m_HPPackServer->CountNewConnections() > 0)
     {
         FMTLOG(fmtlog::INF, "ServerEngine::HistoryDataReplay History Data Replay Start FutureMarketData:{} StockMarketData:{} "
                             "SpotMarketData:{} EventgLog:{} OrderStatus:{} AccountFund:{} AccountPosition:{} RiskReport:{} ColoStatus:{} AppStatus:{}",
@@ -774,19 +783,18 @@ void ServerEngine::HistoryDataReplay()
             }
             bufferQueue.clear();
 
-            if(0 == m_HPPackServer->m_newConnections.size())
+            std::vector<Connection> newConnections = m_HPPackServer->SnapshotNewConnections();
+            if(newConnections.empty())
                 break;
             // EventLog Replay
             for (int i = EventgLogCount; i < m_EventgLogHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_EventgLogHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_EventgLogHistoryQueue.at(i)),
                                              sizeof(m_EventgLogHistoryQueue.at(i)));
                     }
                 }
@@ -798,15 +806,12 @@ void ServerEngine::HistoryDataReplay()
             // OrderStatus Replay
             for (int i = OrderStatusCount; i < m_OrderStatusHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_OrderStatusHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_OrderStatusHistoryQueue.at(i)),
                                              sizeof(m_OrderStatusHistoryQueue.at(i)));
                     }
                 }
@@ -819,15 +824,12 @@ void ServerEngine::HistoryDataReplay()
             // Future Market Data Replay
             for (int i = FutureMarketDataCount; FutureMarketDataCount < m_FutureMarketDataHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_FutureMarketDataHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_FutureMarketDataHistoryQueue.at(i)),
                                              sizeof(m_FutureMarketDataHistoryQueue.at(i)));
                     }
                 }
@@ -840,15 +842,12 @@ void ServerEngine::HistoryDataReplay()
             // Stock Market Data Replay
             for (int i = StockMarketDataCount; StockMarketDataCount < m_StockMarketDataHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_StockMarketDataHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_StockMarketDataHistoryQueue.at(i)),
                                              sizeof(m_StockMarketDataHistoryQueue.at(i)));
                     }
                 }
@@ -861,15 +860,12 @@ void ServerEngine::HistoryDataReplay()
             // Spot Market Data Replay
             for (int i = SpotMarketDataCount; SpotMarketDataCount < m_SpotMarketDataHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_SPOTMARKET) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_SpotMarketDataHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_SpotMarketDataHistoryQueue.at(i)),
                                              sizeof(m_SpotMarketDataHistoryQueue.at(i)));
                     }
                 }
@@ -882,15 +878,12 @@ void ServerEngine::HistoryDataReplay()
             // RiskReport Data Replay
             for (int i = RiskReportCount; RiskReportCount < m_RiskReportHistoryQueue.size(); i++)
             {
-                if(m_HPPackServer->m_newConnections.size() == 0)
-                    break;
-
-                for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it2->second.Messages;
-                    if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+                    std::string Messages = connection.Messages;
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
                     {
-                        m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_RiskReportHistoryQueue.at(i)),
+                        m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_RiskReportHistoryQueue.at(i)),
                                              sizeof(m_RiskReportHistoryQueue.at(i)));
                     }
                 }
@@ -913,42 +906,42 @@ void ServerEngine::HistoryDataReplay()
                     && StockMarketDataCount >= m_StockMarketDataHistoryQueue.size() && OrderStatusCount >= m_OrderStatusHistoryQueue.size()
                     && RiskReportCount >= m_RiskReportHistoryQueue.size() && SpotMarketDataCount >= m_SpotMarketDataHistoryQueue.size())
             {
-                for (auto it1 = m_HPPackServer->m_newConnections.begin(); it1 != m_HPPackServer->m_newConnections.end(); ++it1)
+                for (const Connection& connection : newConnections)
                 {
-                    std::string Messages = it1->second.Messages;
+                    std::string Messages = connection.Messages;
                     // Account Fund Data Replay
-                    if (Message::EClientType::EXMONITOR == it1->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
                     {
                         for (auto it2 = m_LastAccountFundMap.begin(); it2 != m_LastAccountFundMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
                         }
                     }
                     // Account Position Data Replay
-                    if (Message::EClientType::EXMONITOR == it1->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
                     {
                         
                         for (auto it2 = m_LastAccountPostionMap.begin(); it2 != m_LastAccountPostionMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
                         }
                     }
                     // // ColoStatus Data Replay
-                    if (Message::EClientType::EXMONITOR == it1->second.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
                     {
                         
                         for (auto it2 = m_LastColoStatusMap.begin(); it2 != m_LastColoStatusMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
                         }
                     }
                     // // AppStatus Data Replay
-                    if (Message::EClientType::EXMONITOR == it1->second.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
+                    if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
                     {
                         
                         for (auto it2 = m_LastAppStatusMap.begin(); it2 != m_LastAppStatusMap.end(); it2++)
                         {
-                            m_HPPackServer->SendData(it1->second.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
+                            m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it2->second), sizeof(it2->second));
                         }
                     }
                 }
@@ -959,25 +952,26 @@ void ServerEngine::HistoryDataReplay()
         double elapsed = (end - start) / 1000.0;
         FMTLOG(fmtlog::INF, "ServerEngine::HistoryDataReplay History Data Replay End, connections:{}, Replay FutureMarketData:{} "
                             "StockMarketData:{} EventgLog:{} OrderStatus:{}, elapsed:{}s",
-                m_HPPackServer->m_newConnections.size(), FutureMarketDataCount, StockMarketDataCount, EventgLogCount, OrderStatusCount, elapsed);
+                m_HPPackServer->CountNewConnections(), FutureMarketDataCount, StockMarketDataCount, EventgLogCount, OrderStatusCount, elapsed);
         // clear
-        m_HPPackServer->m_newConnections.clear();
+        m_HPPackServer->ClearNewConnections();
     }
 }
 
 void ServerEngine::LastHistoryDataReplay()
 {
+    const std::vector<Connection> newConnections = m_HPPackServer->SnapshotNewConnections();
     // EventLog Replay
     for (int i = 0; i < m_EventgLogHistoryQueue.size(); i++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_EVENTLOG) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(m_EventgLogHistoryQueue.at(i)), sizeof(m_EventgLogHistoryQueue.at(i)));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(m_EventgLogHistoryQueue.at(i)), sizeof(m_EventgLogHistoryQueue.at(i)));
             }
         }
     }
@@ -985,116 +979,116 @@ void ServerEngine::LastHistoryDataReplay()
     // AccountFund Replay
     for (auto it1 = m_LastAccountFundMap.begin(); it1 != m_LastAccountFundMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTFUND) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
     // AccountPosition Replay
     for (auto it1 = m_LastAccountPostionMap.begin(); it1 != m_LastAccountPostionMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ACCOUNTPOSITION) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
     // Market Data Replay
-    for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+    for (const Connection& connection : newConnections)
     {
-        std::string Messages = it2->second.Messages;
-        if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
+        std::string Messages = connection.Messages;
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_FUTUREMARKET) != std::string::npos)
         {
             for(auto it3 = m_LastFutureMarketDataMap.begin(); it3 != m_LastFutureMarketDataMap.end(); it3++)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
             }
         }
 
-        if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
+        if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_STOCKMARKET) != std::string::npos)
         {
             for(auto it3 = m_LastStockMarketDataMap.begin(); it3 != m_LastStockMarketDataMap.end(); it3++)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&it3->second, sizeof(it3->second));
             }
         }
     }
     // OrderStatus Replay
     for (auto it1 = m_OrderStatusHistoryQueue.begin(); it1 != m_OrderStatusHistoryQueue.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_ORDERSTATUS) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(*it1), sizeof(*it1));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(*it1), sizeof(*it1));
             }
         }
     }
     // RiskReport
     for (auto it1 = m_LastTickerCancelRiskReportMap.begin(); it1 != m_LastTickerCancelRiskReportMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
     for (auto it1 = m_LastLockedAccountRiskReportMap.begin(); it1 != m_LastLockedAccountRiskReportMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
     for (auto it1 = m_LastRiskLimitRiskReportMap.begin(); it1 != m_LastRiskLimitRiskReportMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
 
     for (auto it1 = m_LastRiskPositionLimitMap.begin(); it1 != m_LastRiskPositionLimitMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_RISKREPORT) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
@@ -1102,14 +1096,14 @@ void ServerEngine::LastHistoryDataReplay()
     // ColoStatus Replay
     for (auto it1 = m_LastColoStatusMap.begin(); it1 != m_LastColoStatusMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_COLOSTATUS) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
@@ -1117,18 +1111,18 @@ void ServerEngine::LastHistoryDataReplay()
     // AppStatus Replay
     for (auto it1 = m_LastAppStatusMap.begin(); it1 != m_LastAppStatusMap.end(); it1++)
     {
-        if(m_HPPackServer->m_newConnections.size() == 0)
+        if(newConnections.empty())
             break;
-        for (auto it2 = m_HPPackServer->m_newConnections.begin(); it2 != m_HPPackServer->m_newConnections.end(); ++it2)
+        for (const Connection& connection : newConnections)
         {
-            std::string Messages = it2->second.Messages;
-            if (Message::EClientType::EXMONITOR == it2->second.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
+            std::string Messages = connection.Messages;
+            if (Message::EClientType::EXMONITOR == connection.ClientType && Messages.find(MESSAGE_APPSTATUS) != std::string::npos)
             {
-                m_HPPackServer->SendData(it2->second.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
+                m_HPPackServer->SendData(connection.dwConnID, (const unsigned char *)&(it1->second), sizeof(it1->second));
             }
         }
     }
-    m_HPPackServer->m_newConnections.clear();
+    m_HPPackServer->ClearNewConnections();
 }
 
 void ServerEngine::UpdateUserPermissionTable(const Message::PackMessage &msg)
@@ -1220,8 +1214,12 @@ bool ServerEngine::ParseUpdateUserPermissionCommand(const std::string& cmd, std:
         auto it = m_UserPermissionMap.find(UserName);
         if(m_UserPermissionMap.end() == it)
         {
-            sprintf(buffer, "INSERT INTO UserPermissionTable(UserName,PassWord,Role,Plugins,Messages,UpdateTime) VALUES ('%s', '%s', '%s', '%s', '%s', '%s');",
-                    UserName.c_str(), PassWord.c_str(), Role.c_str(), Plugins.c_str(), Messages.c_str(), CurrentTime.c_str());
+            auto result = fmt::format_to_n(
+                buffer, sizeof(buffer) - 1,
+                "INSERT INTO UserPermissionTable(UserName,PassWord,Role,Plugins,Messages,UpdateTime) "
+                "VALUES ('{}', '{}', '{}', '{}', '{}', '{}');",
+                UserName, PassWord, Role, Plugins, Messages, CurrentTime);
+            *result.out = '\0';
             op = "INSERT";
         }
         else
@@ -1229,13 +1227,19 @@ bool ServerEngine::ParseUpdateUserPermissionCommand(const std::string& cmd, std:
             // Update
             if(Utils::equalWith(Operation, "Add") || Utils::equalWith(Operation, "Update"))
             {
-                sprintf(buffer, "UPDATE UserPermissionTable SET PassWord='%s',Role='%s',Plugins='%s',Messages='%s',UpdateTime='%s' WHERE UserName='%s';",
-                        PassWord.c_str(), Role.c_str(), Plugins.c_str(), Messages.c_str(), CurrentTime.c_str(), UserName.c_str());
+                auto result = fmt::format_to_n(
+                    buffer, sizeof(buffer) - 1,
+                    "UPDATE UserPermissionTable SET PassWord='{}',Role='{}',Plugins='{}',Messages='{}',"
+                    "UpdateTime='{}' WHERE UserName='{}';",
+                    PassWord, Role, Plugins, Messages, CurrentTime, UserName);
+                *result.out = '\0';
                 op = "UPDATE";
             }
             else if(Utils::equalWith(Operation, "Delete"))
             {
-                sprintf(buffer, "DELETE FROM UserPermissionTable WHERE UserName='%s';", UserName.c_str());
+                auto result = fmt::format_to_n(buffer, sizeof(buffer) - 1,
+                                               "DELETE FROM UserPermissionTable WHERE UserName='{}';", UserName);
+                *result.out = '\0';
                 op = "DELETE";
             }
         }
@@ -1246,7 +1250,8 @@ bool ServerEngine::ParseUpdateUserPermissionCommand(const std::string& cmd, std:
     else
     {
         ret = false;
-        sprintf(rsp.ErrorMsg, "invalid command: %s", cmd.c_str());
+        auto result = fmt::format_to_n(rsp.ErrorMsg, sizeof(rsp.ErrorMsg) - 1, "invalid command: {}", cmd);
+        *result.out = '\0';
         FMTLOG(fmtlog::WRN, "ServerEngine::ParseUpdateUserPermissionCommand invalid command, {}", cmd);
     }
 
@@ -1313,10 +1318,9 @@ bool ServerEngine::QueryUserPermission()
     }
     else
     {
-        for (auto it1 = m_HPPackServer->m_sConnections.begin(); it1 != m_HPPackServer->m_sConnections.end(); ++it1)
-        {
-            if (Message::EClientType::EXMONITOR == it1->second.ClientType &&
-                    (Utils::equalWith(it1->second.Account, "root") || Utils::equalWith(it1->second.Account, "admin")))
+        m_HPPackServer->ForEachConnection([&](const Connection& connection) {
+            if (Message::EClientType::EXMONITOR == connection.ClientType &&
+                    (Utils::equalWith(connection.Account, "root") || Utils::equalWith(connection.Account, "admin")))
             {
                 for (auto it2 = m_UserPermissionMap.begin(); it2 != m_UserPermissionMap.end(); it2++)
                 {
@@ -1324,11 +1328,11 @@ bool ServerEngine::QueryUserPermission()
                     memset(&message, 0, sizeof(message));
                     message.MessageType = Message::EMessageType::ELoginResponse;
                     memcpy(&message.LoginResponse, &it2->second, sizeof(message.LoginResponse));
-                    m_HPPackServer->SendData(it1->second.dwConnID,
+                    m_HPPackServer->SendData(connection.dwConnID,
                                          (const unsigned char *)&message, sizeof(message));
                 }
             }
-        }
+        });
     }
     return ret;
 }
@@ -1348,8 +1352,13 @@ void ServerEngine::UpdateAppStatusTable()
             if(Status != "NoStart")
             {
                 char sql[256] = {0};
-                sprintf(sql, "INSERT INTO AppStatusTable(Colo, AppName, Account, PID, Status, UpdateTime) VALUES ('%s', '%s', '%s', '%d', '%s', '%s');", 
-                    it->second.Colo, it->second.AppName, it->second.Account, it->second.PID, it->second.Status, Utils::getCurrentTimeUs());
+                auto result = fmt::format_to_n(
+                    sql, sizeof(sql) - 1,
+                    "INSERT INTO AppStatusTable(Colo, AppName, Account, PID, Status, UpdateTime) "
+                    "VALUES ('{}', '{}', '{}', '{}', '{}', '{}');",
+                    it->second.Colo, it->second.AppName, it->second.Account, it->second.PID,
+                    it->second.Status, Utils::getCurrentTimeUs());
+                *result.out = '\0';
                 m_UserDBManager->UpdateAppStatusTable(sql, "INSERT", &ServerEngine::sqlite3_callback_AppStatus, errorString);
             }
         }
@@ -1412,7 +1421,11 @@ void ServerEngine::CheckAppStatus()
             if(Utils::equalWith(it->second.Status, "NoStart"))
             {
                 char errorString[256] = {0};
-                sprintf(errorString, "Colo: %s AppName: %s Account: %s NoStart", it->second.Colo, it->second.AppName, it->second.Account);
+                auto result = fmt::format_to_n(
+                    errorString, sizeof(errorString) - 1,
+                    "Colo: {} AppName: {} Account: {} NoStart",
+                    it->second.Colo, it->second.AppName, it->second.Account);
+                *result.out = '\0';
                 Message::PackMessage message;
                 memset(&message, 0, sizeof(message));
                 message.MessageType = Message::EMessageType::EEventLog;

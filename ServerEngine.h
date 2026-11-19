@@ -6,11 +6,11 @@
 #include <mutex>
 #include <stdlib.h>
 #include <thread>
-#include <unordered_map>
 #include "HPPackServer.h"
 #include "YMLConfig.hpp"
 #include "UserDBManager.hpp"
 #include "SnapShotHelper.hpp"
+#include "phmap.h"
 
 class ServerEngine
 {
@@ -63,9 +63,13 @@ private:
     int m_AppCheckTime;
     int m_AppStatusStoreTime;
     std::thread* m_WorkThread;
-    static std::unordered_map<std::string, Message::TLoginResponse> m_UserPermissionMap;
+    static phmap::flat_hash_map<std::string, Message::TLoginResponse,
+                                phmap::Hash<std::string>,
+                                phmap::EqualTo<std::string>> m_UserPermissionMap;
     UserDBManager* m_UserDBManager;
-    static std::unordered_map<std::string, Message::TAppStatus> m_AppStatusMap;
+    static phmap::flat_hash_map<std::string, Message::TAppStatus,
+                                phmap::Hash<std::string>,
+                                phmap::EqualTo<std::string>> m_AppStatusMap;
     std::vector<Message::PackMessage> m_FutureMarketDataHistoryQueue;
     std::vector<Message::PackMessage> m_StockMarketDataHistoryQueue;
     std::vector<Message::PackMessage> m_SpotMarketDataHistoryQueue;
@@ -76,18 +80,40 @@ private:
     std::vector<Message::PackMessage> m_AccountPositionHistoryQueue;
     std::vector<Message::PackMessage> m_ColoStatusHistoryQueue;
     std::vector<Message::PackMessage> m_AppStatusHistoryQueue;
-    std::unordered_map<std::string, Message::PackMessage> m_LastAccountPostionMap; // Account + ":" + Ticker, AccountPostion
-    std::unordered_map<std::string, Message::PackMessage> m_LastAccountFundMap;// Account, AccountFund
-    std::unordered_map<std::string, Message::PackMessage> m_LastTickerCancelRiskReportMap;// Product + ":" + Ticker, RiskReport
-    std::unordered_map<std::string, Message::PackMessage> m_LastLockedAccountRiskReportMap; // Account, RiskReport
-    std::unordered_map<std::string, Message::PackMessage> m_LastRiskLimitRiskReportMap;// RiskID, RiskReport
-    std::unordered_map<std::string, Message::PackMessage> m_LastColoStatusMap; // Colo, ColoStatus
-    std::unordered_map<std::string, Message::PackMessage> m_LastAppStatusMap;// Colo + ":" + AppName + ":" + Account, AppStatus
-    std::unordered_map<std::string, Message::PackMessage> m_LastFutureMarketDataMap;// Ticker, FutureMarketData
-    std::unordered_map<std::string, Message::PackMessage> m_LastStockMarketDataMap;// Ticker, StockMarketData
-    std::unordered_map<std::string, Message::PackMessage> m_LastSpotMarketDataMap;// Ticker, SpotMarketData
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastAccountPostionMap; // Account + ":" + Ticker, AccountPostion
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastAccountFundMap;// Account, AccountFund
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastTickerCancelRiskReportMap;// Product + ":" + Ticker, RiskReport
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastLockedAccountRiskReportMap; // Account, RiskReport
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastRiskLimitRiskReportMap;// RiskID, RiskReport
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastColoStatusMap; // Colo, ColoStatus
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastAppStatusMap;// Colo + ":" + AppName + ":" + Account, AppStatus
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastFutureMarketDataMap;// Ticker, FutureMarketData
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastStockMarketDataMap;// Ticker, StockMarketData
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastSpotMarketDataMap;// Ticker, SpotMarketData
     std::string m_SnapShotPath;
-    std::unordered_map<std::string, Message::PackMessage> m_LastRiskPositionLimitMap;// RiskID + ":" + Account + ":" + "Ticker" + ":" + EngineID
+    phmap::flat_hash_map<std::string, Message::PackMessage,
+                         phmap::Hash<std::string>,
+                         phmap::EqualTo<std::string>> m_LastRiskPositionLimitMap;// RiskID + ":" + Account + ":" + "Ticker" + ":" + EngineID
 };
 
 #endif // SERVERENGINE_H
